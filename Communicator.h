@@ -2,6 +2,7 @@
 #define COMMUNICATOR
 
 #include "Common.h"
+#include "hardware/dma.h"
 
 #define MASTER_CHECK_PIN 0
 uint8_t picoIndex = 255;
@@ -14,6 +15,9 @@ typedef struct
     uint8_t MISO;
     uint8_t CS;
     bool master;
+
+    uint dma_tx;
+    uint dma_rx;
 } SPI_Port;
 
 typedef enum
@@ -27,7 +31,8 @@ typedef enum
 
 typedef enum
 {
-    ID_SET, // set the pico's ID
+    ID_SET,    // set the pico's ID
+    ROLL_CALL, // Check how many picos there are
     OTHER,
 } MessageType;
 
@@ -44,6 +49,8 @@ typedef struct
     uint16_t length;
 
     uint64_t timeOut;
+
+    bool needResponse;
 } Message;
 
 #define MESSAGE_HEAD_LENGTH   \
@@ -66,10 +73,10 @@ uint8_t availableIDs[MAX_MESSAGES / 8];
 #define POLL_BUFFER_LENGTH 3
 
 #define POLL_INTERVAL_FAST 50
-#define POLL_FAST_THRESHOLD 6
+#define POLL_FAST_THRESHOLD 3
 
 #define POLL_INTERVAL_MEDIUM 100
-#define POLL_MEDIUM_THRESHOLD 2
+#define POLL_MEDIUM_THRESHOLD 1
 
 #define POLL_INTERVAL_SLOW 500
 #define POLL_SLOW_THRESHOLD 0
@@ -80,13 +87,8 @@ struct repeating_timer masterSendTimer;
 
 uint8_t *CreateBuffer(Message *message, uint16_t bufferLength)
 {
-    if (bufferLength < message->length + MESSAGE_HEAD_LENGTH)
-    {
-        printf("ERR: buffer is smaller than required size");
-        return NULL;
-    }
-    uint8_t *buffer = malloc(bufferLength);
-    memset(buffer, 0, bufferLength);
+    uint8_t *buffer = malloc(MESSAGE_HEAD_LENGTH+bufferLength);
+    memset(buffer, 0, MESSAGE_HEAD_LENGTH+bufferLength);
     memcpy(buffer, message, MESSAGE_HEAD_LENGTH);
     memcpy(buffer + MESSAGE_HEAD_LENGTH, message->data, message->length);
     return buffer;
@@ -109,7 +111,7 @@ Message *BufferToMessage(uint8_t *buffer, uint16_t length)
 }
 
 // Creates a copy of the data and instantiates a message
-void QueueMessageWithID(uint16_t ID, MessageStatus code, MessageType type, uint8_t target, uint8_t *data, uint16_t length)
+void QueueMessageWithID(uint16_t ID, MessageStatus code, MessageType type, uint8_t target, uint8_t *data, uint16_t length, bool needResponse)
 {
     Message *message = malloc(sizeof(Message));
     message->code = code;
@@ -120,11 +122,11 @@ void QueueMessageWithID(uint16_t ID, MessageStatus code, MessageType type, uint8
     message->data = malloc(length);
     memcpy(message->data, data, length);
     message->length = length;
-
+  printf("Queue message\n");
     PushList(&messagesOut, message);
 }
 // Creates a copy of the data and instantiates a message
-void QueueMessage(MessageStatus code, MessageType type, uint8_t target, uint8_t *data, uint16_t length)
+void QueueMessage(MessageStatus code, MessageType type, uint8_t target, uint8_t *data, uint16_t length, bool needResponse)
 {
 
     uint16_t claimID = 0;
@@ -133,19 +135,70 @@ void QueueMessage(MessageStatus code, MessageType type, uint8_t target, uint8_t 
         claimID++;
         if (claimID > MAX_MESSAGES)
         {
-            printf("ERR ran out of message IDs\n");
+            panic("ERR ran out of message IDs\n");
             return;
         }
     }
     availableIDs[claimID / 8] |= (128 >> (claimID % 8));
 
-    QueueMessageWithID(claimID, code, type, target, data, length);
+    QueueMessageWithID(claimID, code, type, target, data, length, needResponse);
 }
 void ReleaseMessageID(uint16_t ID)
 {
     availableIDs[ID / 8] &= ~(128 >> (ID % 8));
 }
 
+// Modified from raspberry pi pico example "spi_dma.c"
+void SPI_DMA(SPI_Port *port, uint8_t *outputBuffer, uint8_t *inputBuffer, uint16_t bufferSize)
+{
+    printf("Setup spi DMA\n");
+    port->dma_tx = dma_claim_unused_channel(false);
+    port->dma_rx = dma_claim_unused_channel(false);
+
+    // configure output
+    dma_channel_config c = dma_channel_get_default_config(port->dma_tx);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    channel_config_set_dreq(&c, spi_get_dreq(port->port, true));
+    dma_channel_configure(port->dma_tx, &c,
+                          &spi_get_hw(port->port)->dr, // write address
+                          outputBuffer,                // read address
+                          bufferSize,                  // element count (each element is of size transfer_data_size)
+                          false);                      // don't start yet
+    // configure input
+    c = dma_channel_get_default_config(port->dma_rx);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    channel_config_set_dreq(&c, spi_get_dreq(port->port, false));
+    channel_config_set_read_increment(&c, false);
+    channel_config_set_write_increment(&c, true);
+    dma_channel_configure(port->dma_rx, &c,
+                          inputBuffer,                 // write address
+                          &spi_get_hw(port->port)->dr, // read address
+                          bufferSize,                  // element count (each element is of size transfer_data_size)
+                          false);                      // don't start yet
+
+    uint64_t timeOut = time_us_64();
+    gpio_put(port->CS, false);
+    dma_start_channel_mask((1u << port->dma_tx) | (1u << port->dma_rx));
+    printf("Wait for completion\n");
+
+    while(dma_channel_is_busy(port->dma_rx) || dma_channel_is_busy(port->dma_tx)){
+      if(time_us_64() - timeOut > 50*1000){
+        dma_channel_abort(port->dma_tx);
+        dma_channel_abort(port->dma_rx);
+        dma_unclaim_mask((1u << port->dma_tx) | (1u << port->dma_rx));
+        dma_channel_unclaim(port->dma_tx);
+    dma_channel_unclaim(port->dma_rx);
+        gpio_put(port->CS, true);
+        printf("DMA aborted\n");
+        return;
+      }
+      tight_loop_contents();
+    }
+    gpio_put(port->CS, true);
+    printf("DMA completed\n");
+    dma_channel_unclaim(port->dma_tx);
+    dma_channel_unclaim(port->dma_rx);
+}
 void SPI_Send(bool isMaster)
 {
     SPI_Port *port = &spiIn;
@@ -196,7 +249,7 @@ void SPI_Send(bool isMaster)
     }
 
     uint8_t startTransactBufferIn[POLL_BUFFER_LENGTH];
-    spi_write_read_blocking(port->port, startTransactBufferOut, startTransactBufferIn, POLL_BUFFER_LENGTH);
+    SPI_DMA(port, startTransactBufferOut, startTransactBufferIn, POLL_BUFFER_LENGTH);
 
     if (startTransactBufferIn[0] == 0 && startTransactBufferOut[0] == 0)
     {
@@ -208,10 +261,12 @@ void SPI_Send(bool isMaster)
     uint16_t masterLength = 0;
     if (startTransactBufferIn[0] == 1)
     {
+      printf("slave has message\n");
         slaveLength = startTransactBufferIn[1] | ((startTransactBufferIn[2] & 0xFF) << 8);
     }
     if (startTransactBufferOut[0] == 1)
     {
+      printf("master has message\n");
         masterLength = message->length;
     }
 
@@ -229,11 +284,12 @@ void SPI_Send(bool isMaster)
     }
 
     uint8_t *bufferIn = CreateBufferEmpty(agreedLength);
-    spi_write_read_blocking(port->port, bufferOut, bufferIn, agreedLength);
+    SPI_DMA(port, bufferOut, bufferIn, agreedLength);
 
-    if (message->source == picoIndex)
+    if (message->source == picoIndex && message->needResponse)
     {
         message->timeOut = time_us_64();
+        printf("Moving outgoing to waiting\n");
         PushList(&messagesWaitingAck, DeleteListElement(&messagesOut, messageIndex));
     }
     else
@@ -248,7 +304,10 @@ void SPI_Send(bool isMaster)
         if (message->target == picoIndex)
         {
             if (message->code == NEW_MESSAGE)
+            {
                 PushList(&messagesIn, message);
+                QueueMessageWithID(message->id, ACK, message->type, message->source, (uint8_t[0]){}, 0, false);
+            }
             else
             {
                 if (message->code == ACK)
@@ -296,17 +355,19 @@ void SPI_Send(bool isMaster)
                     picoIndex = message->target;
                     printf("Got ID: %d\n", picoIndex);
                     gpio_put(25, true);
-                    QueueMessage(NEW_MESSAGE, ID_SET, picoIndex + 1, (uint8_t[0]){}, 0);
-                    QueueMessageWithID(message->id, ACK, OTHER, picoIndex - 1, (uint8_t[0]){}, 0);
+                    QueueMessage(NEW_MESSAGE, ID_SET, picoIndex + 1, (uint8_t[0]){}, 0, true);
+                    QueueMessageWithID(message->id, ACK, ID_SET, picoIndex - 1, (uint8_t[0]){}, 0, false);
                 }
             }
             else
             {
+              printf("Moving message from slave to output\n");
                 PushList(&messagesOut, message);
             }
         }
     }
     free(bufferIn);
+    printf("Messages left after send: %d\n",messagesOut.count);
 
     return;
 }
@@ -418,11 +479,11 @@ void SetupSPI()
     InitSPIPort(&spiOut);
 }
 
-void AddMasterSendTimer(){
-    add_repeating_timer_ms(POLL_INTERVAL_SLOW, SPI_RightIRQ, NULL, &masterSendTimer);
-}
 void SetupComms()
 {
+  InitializeList(&messagesIn);
+  InitializeList(&messagesWaitingAck);
+  InitializeList(&messagesOut);
     CheckFirstPico();
     SetupSPI();
 
@@ -430,9 +491,8 @@ void SetupComms()
     {
         printf("Got ID: %d\n", picoIndex);
         gpio_put(25, true);
-        QueueMessage(NEW_MESSAGE, ID_SET, 1, (uint8_t[0]){}, 0);
-    }
-
+        QueueMessage(NEW_MESSAGE, ID_SET, 1, (uint8_t[0]){}, 0, true);
+    }add_repeating_timer_ms(POLL_INTERVAL_SLOW, SPI_RightIRQ, NULL, &masterSendTimer);
 }
 
 #endif

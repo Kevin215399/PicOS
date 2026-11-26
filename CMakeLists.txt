@@ -48,7 +48,16 @@ pico_enable_stdio_usb(PicOS 1)
 target_link_libraries(PicOS
         pico_stdlib
         hardware_spi
+        hardware_dma
         )
+
+if(PICO_CYW43_SUPPORTED)
+    target_link_libraries(PicOS PRIVATE
+        pico_cyw43_arch_lwip_threadsafe_background
+        pico_lwip_sntp
+        pico_lwip_http
+    )
+endif()
 
 # Add the standard include files to the build
 target_include_directories(PicOS PRIVATE
