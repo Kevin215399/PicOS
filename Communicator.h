@@ -33,6 +33,8 @@ typedef enum
 {
     ID_SET,    // set the pico's ID
     ROLL_CALL, // Check how many picos there are
+    HAS_WIFI, // Tell the master that server has wifi
+    ASSIGN_ROLL, //Assign job to pico
     OTHER,
 } MessageType;
 

@@ -23,7 +23,7 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-set(PICO_BOARD pico2 CACHE STRING "Board type")
+set(PICO_BOARD pico2_w CACHE STRING "Board type")
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
@@ -45,18 +45,19 @@ pico_enable_stdio_uart(PicOS 0)
 pico_enable_stdio_usb(PicOS 1)
 
 # Add the standard library to the build
-target_link_libraries(PicOS
+target_link_libraries(PicOS 
         pico_stdlib
         hardware_spi
         hardware_dma
         )
 
 if(PICO_CYW43_SUPPORTED)
-    target_link_libraries(PicOS PRIVATE
+    message(STATUS "Has wifi")
+    target_link_libraries(PicOS
         pico_cyw43_arch_lwip_threadsafe_background
-        pico_lwip_sntp
-        pico_lwip_http
     )
+else()
+    message(STATUS "No wifi")
 endif()
 
 # Add the standard include files to the build

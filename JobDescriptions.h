@@ -73,7 +73,7 @@ const JobInfo userJob =
         (uint8_t[]){JOB_KERNEL, 5, JOB_STORAGE, 15}, 2,
         true};
 
-JobInfo *jobList[] ={
+const JobInfo *jobList[] ={
     &kernelJob,
     &hdmiJob,
     &storageJob,
