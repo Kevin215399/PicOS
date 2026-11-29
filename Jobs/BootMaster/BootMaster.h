@@ -4,11 +4,7 @@
 #include "Common.h"
 #include "JobDescriptions.h"
 #include "Communicator.h"
-
-#define HDMI_PICO 0
-#define USB_PICO_MIN 0
-#define USB_PICO_MAX 2
-#define STORAGE_PICO 4
+#include "HardwarePicoJobs.h"
 
 bool isBootMaster = false;
 
@@ -18,6 +14,13 @@ typedef struct
     uint16_t picoCount;
     GeneralList *picoJobs;
 } BootMasterVars;
+
+typedef struct
+{
+    uint8_t majorVersion;
+    uint16_t minorVersion;
+    uint16_t patchVersion;
+} VersionData;
 
 BootMasterVars *bootMasterVars = NULL;
 
@@ -127,6 +130,10 @@ void RollCall()
         }
     }
     printf("Detected %d picos\n", bootMasterVars->picoCount);
+}
+
+void AssignJobs()
+{
 
     bootMasterVars->picoJobs = (GeneralList *)malloc(sizeof(GeneralList) * bootMasterVars->picoCount);
     for (int i = 0; i < bootMasterVars->picoCount; i++)
@@ -229,6 +236,107 @@ void RollCall()
     }
 }
 
+void UpdateToHighestVersion()
+{
+    uint8_t versionsGot = 0;
+    VersionData highestVersion = {0};
+    GeneralList picosWithHighestVersion;
+    InitializeList(&picosWithHighestVersion);
+
+    while (versionsGot < bootMasterVars->picoCount)
+    {
+        Message *versionMessage = FindReceivedMessageByType(SEND_VERSION);
+        if (versionMessage == NULL)
+            continue;
+        printf("Received a version from pico %d\n", versionMessage->source);
+        VersionData version;
+        version.majorVersion = versionMessage->data[0];
+        version.minorVersion |= versionMessage->data[1];
+        version.minorVersion |= ((uint16_t)versionMessage->data[2]) << 8;
+        version.patchVersion |= versionMessage->data[3];
+        version.patchVersion |= ((uint16_t)versionMessage->data[4]) << 8;
+
+        printf("Version: %d.%d.%d\n", version.majorVersion, version.minorVersion, version.patchVersion);
+        bool isHighest = false;
+        if (version.majorVersion > highestVersion.majorVersion)
+        {
+            isHighest = true;
+        }
+        else if (version.majorVersion == highestVersion.majorVersion)
+        {
+            if (version.minorVersion > highestVersion.minorVersion)
+            {
+                isHighest = true;
+            }
+            else if (version.minorVersion == highestVersion.minorVersion)
+            {
+                if (version.patchVersion > highestVersion.patchVersion)
+                {
+                    isHighest = true;
+                }
+            }
+        }
+        if (isHighest)
+        {
+            printf("New highest version\n");
+            highestVersion = version;
+            EmptyList(&picosWithHighestVersion);
+        }
+        if (memcmp(&highestVersion, &version, sizeof(VersionData)) == 0)
+        {
+            PushByte(&picosWithHighestVersion, versionMessage->source);
+        }
+        versionsGot++;
+
+        DeleteReceivedMessage(versionMessage);
+    }
+    printf("Got all server versions\n");
+
+    bool *picosNeedingUpdate = malloc(bootMasterVars->picoCount);
+    memset(picosNeedingUpdate, 255, bootMasterVars->picoCount);
+
+    for (int i = 0; i < picosWithHighestVersion.count; i++)
+    {
+        uint8_t *picoIndex = ListGetIndex(&picosWithHighestVersion, i);
+        picosNeedingUpdate[*picoIndex] = false;
+    }
+    for (int i = 0; i < bootMasterVars->picoCount; i++)
+    {
+        if (picosNeedingUpdate)
+        {
+            printf("Pico %d needs update\n");
+
+            uint8_t findFlashSource = i;
+            while (picosNeedingUpdate[findFlashSource])
+            {
+                if (findFlashSource == 0)
+                {
+                    panic("Could not find source for flash update for pico %d\n", i);
+                }
+                findFlashSource--;
+            }
+            QueueMessage(NEW_MESSAGE, UPDATE_NEIGHBOR, findFlashSource, (uint8_t[]){}, 0, true);
+
+            while (true)
+            {
+                Message *updateFinished = FindReceivedMessageByType(UPDATE_COMPLETE);
+                if (updateFinished == NULL)
+                    continue;
+                if (updateFinished->code != NEW_MESSAGE)
+                    continue;
+                if (updateFinished->source != findFlashSource)
+                    continue;
+                // Update was completed
+                picosNeedingUpdate[findFlashSource + 1] = false;
+                break;
+            }
+
+            i = findFlashSource + 1;
+        }
+    }
+    printf("All updates complete\n");
+}
+
 void RunBootMaster()
 {
 
@@ -248,6 +356,10 @@ void RunBootMaster()
     }
 
     RollCall();
+
+    UpdateToHighestVersion();
+
+    AssignJobs();
 }
 
 #endif

@@ -38,17 +38,24 @@ pico_sdk_init()
 add_executable(PicOS PicOS.c )
 
 pico_set_program_name(PicOS "PicOS")
+
+
+
 pico_set_program_version(PicOS "0.1")
 
 # Modify the below lines to enable/disable output over UART/USB
 pico_enable_stdio_uart(PicOS 0)
 pico_enable_stdio_usb(PicOS 1)
 
+
+add_subdirectory(lib/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico-main/src)
+
 # Add the standard library to the build
 target_link_libraries(PicOS 
         pico_stdlib
         hardware_spi
         hardware_dma
+        no-OS-FatFS-SD-SDIO-SPI-RPi-Pico
         )
 
 if(PICO_CYW43_SUPPORTED)
@@ -60,6 +67,7 @@ else()
     message(STATUS "No wifi")
 endif()
 
+
 # Add the standard include files to the build
 target_include_directories(PicOS PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
@@ -67,3 +75,9 @@ target_include_directories(PicOS PRIVATE
 
 pico_add_extra_outputs(PicOS)
 
+add_custom_command(
+    TARGET PicOS
+    PRE_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        -P "${CMAKE_CURRENT_LIST_DIR}/version.cmake"
+)

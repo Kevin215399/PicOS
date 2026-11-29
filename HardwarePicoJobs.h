@@ -1,0 +1,9 @@
+#ifndef HARDWARE_CONSTANTS
+#define HARDWARE_CONSTANTS
+
+#define HDMI_PICO 0
+#define USB_PICO_MIN 0
+#define USB_PICO_MAX 2
+#define STORAGE_PICO 4
+
+#endif
