@@ -21,6 +21,7 @@ bool UpdatePacketReceived(Message *response);
 // send the version number to master
 void SendVersionNumber()
 {
+    
     QueueMessage(NEW_MESSAGE, SEND_VERSION, 0,
                  (uint8_t[5]){(uint8_t)MAJOR_VERSION,
                               ((uint16_t)MINOR_VERSION) & 0xFF,

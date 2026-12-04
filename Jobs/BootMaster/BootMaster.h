@@ -357,7 +357,7 @@ void RunBootMaster()
 
     RollCall();
 
-    UpdateToHighestVersion();
+    //UpdateToHighestVersion();
 
     AssignJobs();
 }

@@ -8,8 +8,8 @@
 #include "Jobs/SD/hw_config.c"
 #include "HardwarePicoJobs.h"
 
-#define RUN_IN_RAM __no_inline_not_in_flash_func
-
+#define RUN_IN_RAM
+//__no_inline_not_in_flash_func
 #define MASTER_CHECK_PIN 0
 uint8_t picoIndex = 255;
 
@@ -79,6 +79,7 @@ typedef struct Message
 
 typedef struct
 {
+    bool isMaster;
     uint dma_tx;
     uint dma_rx;
 
@@ -132,7 +133,7 @@ typedef struct
 
 #define TIMEOUT 5000
 
-#define COMMUNICATION_BAUD 10 * 1000 * 1000
+#define COMMUNICATION_BAUD 100
 
 /*-------------------------------------------*/
 /*----           Variables               ----*/
@@ -154,12 +155,17 @@ struct repeating_timer masterSendTimer;
 
 GeneralList events;
 
+volatile int testDebugPoint = 0;
+
 /*-------------------------------------------*/
 /*----      Function Prototypes          ----*/
 /*-------------------------------------------*/
 
 void RUN_IN_RAM(RestartPolling)();
 void RUN_IN_RAM(SuspendPolling)();
+
+void RUN_IN_RAM(StartSlaveInterrupt)();
+void RUN_IN_RAM(StopSlaveInterrupt)();
 
 /*-------------------------------------------*/
 /*----         Buffer Helpers            ----*/
@@ -253,8 +259,9 @@ Message *RUN_IN_RAM(QueueMessageWithID)(uint16_t ID, MessageStatus code, Message
     message->data = malloc(length);
     memcpy(message->data, data, length);
     message->length = length;
-    printf("Queue message\n");
+    // debugPrintf("Queue message\n");
     PushList(&messagesOut, message);
+    message->needResponse = needResponse;
     return message;
 }
 
@@ -290,52 +297,118 @@ void RUN_IN_RAM(ReleaseMessageID)(uint16_t ID)
     availableIDs[ID / 8] &= ~(128 >> (ID % 8));
 }
 
+void RUN_IN_RAM(MessageReceived)(Message *message)
+{
+    bool success = true;
+    bool handlerCalled = false;
+    for (int i = 0; i < events.count; i++)
+    {
+        OnReceiveEvent *event = ListGetIndex(&events, i);
+        if (event->type == message->type)
+        {
+            success &= event->callback(message);
+            handlerCalled = true;
+        }
+    }
+    if (!handlerCalled)
+        PushList(&messagesIn, message);
+    if (success)
+        QueueMessageWithID(message->id, ACK, message->type, message->source, (uint8_t[0]){}, 0, false);
+    else
+        QueueMessageWithID(message->id, NO_ACK, message->type, message->source, (uint8_t[0]){}, 0, false);
+}
+
 /*-------------------------------------------*/
 /*----          DMA claiming             ----*/
 /*                                           */
 /* Claims a DMA and starts abort/sucess IRQs */
 /*-------------------------------------------*/
 
+void RUN_IN_RAM(InitializeDMAChannel)(Transaction *transaction)
+{ /*
+     transaction->dma_tx = dma_claim_unused_channel(false);
+     transaction->dma_rx = dma_claim_unused_channel(false);
+
+     // configure output
+     dma_channel_config tx = dma_channel_get_default_config(transaction->dma_tx);
+     channel_config_set_transfer_data_size(&tx, DMA_SIZE_8);
+     channel_config_set_dreq(&tx, spi_get_dreq(transaction->port->port, true));
+     channel_config_set_read_increment(&tx, true);
+     channel_config_set_write_increment(&tx, false);
+     // configure input
+     dma_channel_config rx = dma_channel_get_default_config(transaction->dma_rx);
+     channel_config_set_transfer_data_size(&rx, DMA_SIZE_8);
+     channel_config_set_dreq(&rx, spi_get_dreq(transaction->port->port, false));
+     channel_config_set_read_increment(&rx, false);
+     channel_config_set_write_increment(&rx, true);
+
+     */
+}
+void RUN_IN_RAM(InitializeDMAChannels)()
+{
+    InitializeDMAChannel(&transactionIn);
+    InitializeDMAChannel(&transactionOut);
+}
 // Modified from raspberry pi pico example "spi_dma.c"
 void RUN_IN_RAM(SPI_DMA)(Transaction *transaction, uint8_t *outputBuffer, uint8_t *inputBuffer, uint16_t bufferSize, irq_handler_t callback, alarm_callback_t abortCallback)
 {
+    // debugPrintf("Setup spi DMA\n");
 
-    printf("Setup spi DMA\n");
     transaction->dma_tx = dma_claim_unused_channel(false);
     transaction->dma_rx = dma_claim_unused_channel(false);
 
     // configure output
-    dma_channel_config c = dma_channel_get_default_config(transaction->dma_tx);
-    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
-    channel_config_set_dreq(&c, spi_get_dreq(transaction->port->port, true));
-    dma_channel_configure(transaction->dma_tx, &c,
+    dma_channel_config tx = dma_get_channel_config(transaction->dma_tx);
+    channel_config_set_transfer_data_size(&tx, DMA_SIZE_8);
+    channel_config_set_dreq(&tx, spi_get_dreq(transaction->port->port, true));
+    channel_config_set_read_increment(&tx, true);
+    channel_config_set_write_increment(&tx, false);
+    dma_channel_configure(transaction->dma_tx, &tx,
                           &spi_get_hw(transaction->port->port)->dr, // write address
                           outputBuffer,                             // read address
                           bufferSize,                               // element count (each element is of size transfer_data_size)
                           false);                                   // don't start yet
     // configure input
-    c = dma_channel_get_default_config(transaction->dma_rx);
-    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
-    channel_config_set_dreq(&c, spi_get_dreq(transaction->port->port, false));
-    channel_config_set_read_increment(&c, false);
-    channel_config_set_write_increment(&c, true);
-    dma_channel_configure(transaction->dma_rx, &c,
+    dma_channel_config rx = dma_get_channel_config(transaction->dma_rx);
+    channel_config_set_transfer_data_size(&rx, DMA_SIZE_8);
+    channel_config_set_dreq(&rx, spi_get_dreq(transaction->port->port, false));
+    channel_config_set_read_increment(&rx, false);
+    channel_config_set_write_increment(&rx, true);
+    dma_channel_configure(transaction->dma_rx, &rx,
                           inputBuffer,                              // write address
                           &spi_get_hw(transaction->port->port)->dr, // read address
                           bufferSize,                               // element count (each element is of size transfer_data_size)
                           false);                                   // don't start yet
 
     uint64_t timeOut = time_us_64();
-    gpio_put(transaction->port->CS, false);
-    dma_start_channel_mask((1u << transaction->dma_tx) | (1u << transaction->dma_rx));
-    printf("Wait for completion\n");
+
+    testDebugPoint++;
+    // debugPrintf("Wait for RX complete...\n");
 
     transaction->dmaCallback = callback;
     dma_channel_set_irq0_enabled(transaction->dma_rx, true);
     irq_set_exclusive_handler(DMA_IRQ_0, callback);
     irq_set_enabled(DMA_IRQ_0, true);
 
-    transaction->dmaAbortCallback = add_alarm_in_ms(100, abortCallback, NULL, false);
+    if (transaction->isMaster)
+    {
+        // debugPrintf("pulling pin %d low\n", transaction->port->CS);
+        gpio_put(transaction->port->CS, 0);
+    }
+    else
+    {
+        testDebugPoint++;
+        // wait for master to init transaction
+        // debugPrintf("waiting for master...\n");
+        /*while (gpio_get(transaction->port->CS) == 1)
+        {
+            busy_wait_us(1);
+        }*/
+    }
+
+    dma_start_channel_mask((1u << transaction->dma_tx) | (1u << transaction->dma_rx));
+
+    // transaction->dmaAbortCallback = add_alarm_in_ms(100, abortCallback, NULL, false);
 }
 
 /*-------------------------------------------*/
@@ -357,8 +430,6 @@ void RUN_IN_RAM(ClearTransaction)(Transaction *transaction)
 
     if (transaction->dataOut)
         free(transaction->dataOut);
-
-    memset(transaction, 0, sizeof(Transaction));
 }
 
 /*-------------------------------------------*/
@@ -369,6 +440,7 @@ void RUN_IN_RAM(ClearTransaction)(Transaction *transaction)
 
 void RUN_IN_RAM(Abort_DMA)(Transaction *transaction)
 {
+    dma_channel_set_irq0_enabled(transaction->dma_rx, false);
     irq_set_enabled(DMA_IRQ_0, false);
     irq_remove_handler(DMA_IRQ_0, transaction->dmaCallback);
     hardware_alarm_cancel(transaction->dmaAbortCallback);
@@ -376,37 +448,39 @@ void RUN_IN_RAM(Abort_DMA)(Transaction *transaction)
 
     dma_channel_abort(transaction->dma_tx);
     dma_channel_abort(transaction->dma_rx);
-    dma_unclaim_mask((1u << transaction->dma_tx) | (1u << transaction->dma_rx));
-    dma_channel_unclaim(transaction->dma_tx);
-    dma_channel_unclaim(transaction->dma_rx);
-    gpio_put(transaction->port->CS, true);
+
+    if (transaction->isMaster)
+        gpio_put(transaction->port->CS, true);
+
     ClearTransaction(transaction);
-    printf("DMA aborted\n");
-    RestartPolling();
+    // debugPrintf("DMA aborted\n");
 }
 
 void RUN_IN_RAM(ReleaseDMA)(Transaction *transaction)
 {
+    dma_channel_set_irq0_enabled(transaction->dma_rx, false);
     irq_set_enabled(DMA_IRQ_0, false);
     irq_remove_handler(DMA_IRQ_0, transaction->dmaCallback);
     hardware_alarm_cancel(transaction->dmaAbortCallback);
     hardware_alarm_unclaim(transaction->dmaAbortCallback);
 
-    gpio_put(transaction->port->CS, true);
-    printf("DMA completed\n");
-    dma_channel_unclaim(transaction->dma_tx);
-    dma_channel_unclaim(transaction->dma_rx);
+    if (transaction->isMaster)
+        gpio_put(transaction->port->CS, true);
+
+    // debugPrintf("DMA completed\n");
 }
 
 int64_t RUN_IN_RAM(DMA_AbortLeft)(alarm_id_t id, void *user_data)
 {
     Abort_DMA(&transactionIn);
+    StartSlaveInterrupt();
     return 0;
 }
 
 int64_t RUN_IN_RAM(DMA_AbortRight)(alarm_id_t id, void *user_data)
 {
     Abort_DMA(&transactionOut);
+    RestartPolling();
     return 0;
 }
 
@@ -414,6 +488,9 @@ void RUN_IN_RAM(SPI_Agreed)(bool isMaster);
 
 void RUN_IN_RAM(SPI_AgreedLeft)()
 {
+    gpio_put(25, false);
+    dma_hw->ints0 = 1u << transactionIn.dma_rx;
+    testDebugPoint = 5;
     SPI_Agreed(false);
 }
 
@@ -442,12 +519,15 @@ void RUN_IN_RAM(SPI_DataGotRight)()
 
 void RUN_IN_RAM(SPI_Send)(bool isMaster)
 {
+    testDebugPoint = 1;
+    gpio_put(25, !gpio_get(25));
+    // debugPrintf("SPI send\n");
     Transaction *transaction = &transactionIn;
     if (isMaster)
     {
         transaction = &transactionOut;
     }
-    printf("Starting transact\n");
+    // debugPrintf("Starting transact\n");
 
     transaction->handshakeOut = malloc(POLL_BUFFER_LENGTH);
     memset(transaction->handshakeOut, 0, POLL_BUFFER_LENGTH);
@@ -469,26 +549,41 @@ void RUN_IN_RAM(SPI_Send)(bool isMaster)
             // data from right, only send messages that need to go right
             if (isMaster && checkMessage->target > picoIndex)
             {
+                // debugPrintf("target is right\n");
                 transaction->message = checkMessage;
                 break;
             }
             // Data from left, only send messages that need to go left
             if (!isMaster && checkMessage->target < picoIndex)
             {
+                // debugPrintf("target is left\n");
                 transaction->message = checkMessage;
                 break;
             }
-            transaction->messageIndex++;
+            if (checkMessage->target == picoIndex)
+            {
+                // debugPrintf("target is itself\n");
+                MessageReceived(checkMessage);
+                ReleaseMessageID(checkMessage->id);
+                free(DeleteListElement(&messagesOut, transaction->messageIndex));
+            }
+            else
+            {
+                transaction->messageIndex++;
+            }
         }
         if (transaction->message != NULL)
         {
-            printf("Found message to send: index %d\n", transaction->messageIndex);
+            // debugPrintf("Found message to send: index %d\n", transaction->messageIndex);
             transaction->handshakeOut[0] = 1; // Needs to message
             transaction->handshakeOut[1] = transaction->message->length & 0xFF;
             transaction->handshakeOut[2] = (transaction->message->length >> 8) & 0xFF;
         }
     }
     transaction->handshakeIn = malloc(POLL_BUFFER_LENGTH);
+    // memset(transaction->handshakeIn, 0, POLL_BUFFER_LENGTH);
+    // debugPrintf("Calling dma\n");
+
     if (isMaster)
     {
         SPI_DMA(transaction, transaction->handshakeOut, transaction->handshakeIn, POLL_BUFFER_LENGTH, &SPI_AgreedRight, &DMA_AbortRight);
@@ -503,8 +598,8 @@ void RUN_IN_RAM(SPI_Send)(bool isMaster)
 
 void RUN_IN_RAM(SPI_Agreed)(bool isMaster)
 {
-
-    printf("Agreed callback\n");
+    testDebugPoint = 4;
+    debugPrintf("Agreed callback\n");
 
     Transaction *transaction = &transactionIn;
     if (isMaster)
@@ -513,9 +608,20 @@ void RUN_IN_RAM(SPI_Agreed)(bool isMaster)
     }
     ReleaseDMA(transaction);
 
+    gpio_put(25, !gpio_get(25));
+
     if (transaction->handshakeIn[0] == 0 && transaction->handshakeOut[0] == 0)
     {
-        printf("No messages on either side\n");
+        // debugPrintf("No messages on either side\n");
+
+        if (!isMaster)
+        {
+            StartSlaveInterrupt();
+        }
+        else
+        {
+            // RestartPolling();
+        }
         return;
     }
 
@@ -523,17 +629,17 @@ void RUN_IN_RAM(SPI_Agreed)(bool isMaster)
     uint16_t masterLength = 0;
     if (transaction->handshakeIn[0] == 1)
     {
-        printf("slave has message\n");
+        // debugPrintf("slave has message\n");
         slaveLength = transaction->handshakeIn[1] | ((transaction->handshakeIn[2] & 0xFF) << 8);
     }
     if (transaction->handshakeOut[0] == 1)
     {
-        printf("master has message\n");
+        // debugPrintf("master has message\n");
         masterLength = transaction->message->length;
     }
 
     transaction->agreedLength = max(slaveLength, masterLength);
-    printf("Agreed buffer: %d\n", transaction->agreedLength);
+    // debugPrintf("Agreed buffer: %d\n", transaction->agreedLength);
 
     transaction->dataOut = NULL;
     if (transaction->handshakeOut[0] == 1)
@@ -560,8 +666,6 @@ void RUN_IN_RAM(SPI_Agreed)(bool isMaster)
 
 void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
 {
-    printf("data got\n");
-
     Transaction *transaction = &transactionIn;
     if (isMaster)
     {
@@ -569,10 +673,12 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
     }
     ReleaseDMA(transaction);
 
+    // debugPrintf("data got\n");
+
     if (transaction->message->source == picoIndex && transaction->message->needResponse)
     {
         transaction->message->timeOut = time_us_64();
-        printf("Moving outgoing to waiting\n");
+        // debugPrintf("Moving outgoing to waiting\n");
         PushList(&messagesWaitingAck, DeleteListElement(&messagesOut, transaction->messageIndex));
     }
     else
@@ -587,23 +693,7 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
         {
             if (message->code == NEW_MESSAGE)
             {
-                bool success = true;
-                bool handlerCalled = false;
-                for (int i = 0; i < events.count; i++)
-                {
-                    OnReceiveEvent *event = ListGetIndex(&events, i);
-                    if (event->type == message->type)
-                    {
-                        success &= event->callback(message);
-                        handlerCalled = true;
-                    }
-                }
-                if (!handlerCalled)
-                    PushList(&messagesIn, message);
-                if (success)
-                    QueueMessageWithID(message->id, ACK, message->type, message->source, (uint8_t[0]){}, 0, false);
-                else
-                    QueueMessageWithID(message->id, NO_ACK, message->type, message->source, (uint8_t[0]){}, 0, false);
+                MessageReceived(message);
             }
             else
             {
@@ -614,14 +704,14 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
                         Message *check = (Message *)ListGetIndex(&messagesWaitingAck, i);
                         if (check->id = message->id)
                         {
-                            printf("Message %d got ack\n", check->id);
+                            // debugPrintf("Message %d got ack\n", check->id);
                             if (check->callback != NULL)
                             {
-                                printf("Calling response callback\n");
+                                // debugPrintf("Calling response callback\n");
                                 if (!check->callback(message))
                                 {
-                                    printf("Acknowledgement was not discarded\n");
-                                    // callback did not want to discard
+                                    // debugPrintf("Acknowledgement was not discarded\n");
+                                    //  callback did not want to discard
                                     break;
                                 }
                             }
@@ -638,7 +728,7 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
                         Message *check = (Message *)ListGetIndex(&messagesWaitingAck, i);
                         if (check->id = message->id)
                         {
-                            printf("Message %d got noack, re-queueing\n", check->id);
+                            // debugPrintf("Message %d got noack, re-queueing\n", check->id);
                             PushList(&messagesOut, DeleteListElement(&messagesWaitingAck, i));
                             break;
                         }
@@ -646,7 +736,7 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
                 }
                 else
                 {
-                    printf("Code not recognized\n");
+                    // debugPrintf("Code not recognized\n");
                 }
                 free(message->data);
                 free(message);
@@ -660,24 +750,31 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
                 if (message->type == ID_SET)
                 {
                     picoIndex = message->target;
-                    printf("Got ID: %d\n", picoIndex);
-                    gpio_put(25, true);
+                    // debugPrintf("Got ID: %d\n", picoIndex);
+                    MessageReceived(message);
                     QueueMessage(NEW_MESSAGE, ID_SET, picoIndex + 1, (uint8_t[0]){}, 0, true);
                     QueueMessageWithID(message->id, ACK, ID_SET, picoIndex - 1, (uint8_t[0]){}, 0, false);
                 }
             }
             else
             {
-                printf("Moving message from slave to output\n");
+                // debugPrintf("Moving message from slave to output\n");
                 PushList(&messagesOut, message);
             }
         }
     }
-    printf("Messages left after send: %d\n", messagesOut.count);
+    // debugPrintf("Messages left after send: %d\n", messagesOut.count);
 
     ClearTransaction(transaction);
 
-    RestartPolling();
+    if (!isMaster)
+    {
+        StartSlaveInterrupt();
+    }
+    else
+    {
+        // RestartPolling();
+    }
 
     return;
 }
@@ -690,7 +787,9 @@ void RUN_IN_RAM(SPI_DataGot)(bool isMaster)
 
 void RUN_IN_RAM(SPI_LeftIRQ)(uint gpio, uint32_t event_mask)
 {
-    printf("Received invitation from master\n");
+    gpio_acknowledge_irq(gpio, GPIO_IRQ_EDGE_FALL);
+    //StopSlaveInterrupt();
+    // debugPrintf("Received invitation from master\n");
     SPI_Send(false);
 }
 
@@ -699,7 +798,7 @@ bool RUN_IN_RAM(SPI_RightIRQ)(__unused struct repeating_timer *t)
 
     if (picoIndex == STORAGE_PICO)
     {
-        printf("Pico is storage, changing mode\n");
+        // debugPrintf("Pico is storage, changing mode\n");
 
         spi_inst_t *spi = sd_get_by_num(0)->spi_if_p->spi->hw_inst;
 
@@ -707,33 +806,33 @@ bool RUN_IN_RAM(SPI_RightIRQ)(__unused struct repeating_timer *t)
         spi_set_format(spi, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
     }
 
-    printf("Master sending invitation\n");
+    // debugPrintf("Master sending invitation\n");
     SPI_Send(true);
-
-    for (int i = 0; i < messagesWaitingAck.count; i++)
-    {
-        Message *message = (Message *)ListGetIndex(&messagesWaitingAck, i);
-        if (time_us_64() - message->timeOut > TIMEOUT * 1000)
+    /*
+        for (int i = 0; i < messagesWaitingAck.count; i++)
         {
-            printf("Message %d did not get ack before timeout, re-queueing\n", message->id);
-            PushList(&messagesOut, DeleteListElement(&messagesWaitingAck, i));
+            Message *message = (Message *)ListGetIndex(&messagesWaitingAck, i);
+            if (time_us_64() - message->timeOut > TIMEOUT * 1000)
+            {
+                //debugPrintf("Message %d did not get ack before timeout, re-queueing\n", message->id);
+                PushList(&messagesOut, DeleteListElement(&messagesWaitingAck, i));
+            }
         }
-    }
-    if (messagesOut.count >= POLL_FAST_THRESHOLD)
-    {
-        masterSendTimer.delay_us = POLL_INTERVAL_FAST * 1000;
-        printf("High message load\n");
-    }
-    else if (messagesOut.count >= POLL_INTERVAL_MEDIUM)
-    {
-        masterSendTimer.delay_us = POLL_INTERVAL_MEDIUM * 1000;
-        printf("Medium message load\n");
-    }
-    else
-    {
-        masterSendTimer.delay_us = POLL_INTERVAL_SLOW * 1000;
-        printf("Low message load\n");
-    }
+        if (messagesOut.count >= POLL_FAST_THRESHOLD)
+        {
+            masterSendTimer.delay_us = POLL_INTERVAL_FAST * 1000;
+            //debugPrintf("High message load\n");
+        }
+        else if (messagesOut.count >= POLL_INTERVAL_MEDIUM)
+        {
+            masterSendTimer.delay_us = POLL_INTERVAL_MEDIUM * 1000;
+            //debugPrintf("Medium message load\n");
+        }
+        else
+        {
+            masterSendTimer.delay_us = POLL_INTERVAL_SLOW * 1000;
+            //debugPrintf("Low message load\n");
+        }*/
     return false;
 }
 
@@ -745,14 +844,23 @@ bool RUN_IN_RAM(SPI_RightIRQ)(__unused struct repeating_timer *t)
 
 void RUN_IN_RAM(SuspendPolling)()
 {
-    printf("Suspending master polling\n");
+    // debugPrintf("Suspending master polling\n");
     cancel_repeating_timer(&masterSendTimer);
 }
 
 void RUN_IN_RAM(RestartPolling)()
 {
-    printf("Restarting master polling\n");
+    // debugPrintf("Restarting master polling\n");
     add_repeating_timer_ms(POLL_INTERVAL_SLOW, SPI_RightIRQ, NULL, &masterSendTimer);
+}
+
+void RUN_IN_RAM(StopSlaveInterrupt)()
+{
+    gpio_set_irq_enabled(spiIn.CS, GPIO_IRQ_EDGE_FALL, false);
+}
+void RUN_IN_RAM(StartSlaveInterrupt)()
+{
+    gpio_set_irq_enabled_with_callback(spiIn.CS, GPIO_IRQ_EDGE_FALL, true, &SPI_LeftIRQ);
 }
 
 /*-------------------------------------------*/
@@ -765,9 +873,11 @@ void RUN_IN_RAM(RestartPolling)()
 
 void(CheckFirstPico)()
 {
+    gpio_init(MASTER_CHECK_PIN);
     gpio_set_dir(MASTER_CHECK_PIN, false);
     if (gpio_get(MASTER_CHECK_PIN))
     {
+        // debugPrintf("Is master\n");
         picoIndex = 0;
     }
 }
@@ -782,6 +892,7 @@ void(InitSPIPort)(SPI_Port *port)
     gpio_set_function(port->SCK, GPIO_FUNC_SPI);
     gpio_set_function(port->MISO, GPIO_FUNC_SPI);
     gpio_set_function(port->MOSI, GPIO_FUNC_SPI);
+    gpio_init(port->CS);
     gpio_set_function(port->CS, GPIO_FUNC_SIO);
 
     if (port->master)
@@ -791,7 +902,8 @@ void(InitSPIPort)(SPI_Port *port)
     }
     else
     {
-        gpio_set_irq_enabled_with_callback(port->CS, GPIO_IRQ_EDGE_FALL, true, SPI_LeftIRQ);
+
+        gpio_set_dir(port->CS, GPIO_IN);
     }
 }
 
@@ -810,16 +922,33 @@ void(SetupComms)()
     InitializeList(&messagesIn);
     InitializeList(&messagesWaitingAck);
     InitializeList(&messagesOut);
+
+    transactionOut.port = &spiOut;
+    transactionOut.isMaster = true;
+    transactionIn.port = &spiIn;
+    transactionIn.isMaster = false;
     CheckFirstPico();
     SetupSPI();
+    InitializeDMAChannels();
+
+    // delay so that CS can go high before slave starts interrupt
+    sleep_ms(100);
 
     if (picoIndex == 0)
     {
-        printf("Got ID: %d\n", picoIndex);
+        // debugPrintf("Got ID: %d\n", picoIndex);
         gpio_put(25, true);
+        sleep_ms(100);
+        gpio_put(25, false);
         QueueMessage(NEW_MESSAGE, ID_SET, 1, (uint8_t[0]){}, 0, true);
+
+        // add_repeating_timer_ms(POLL_INTERVAL_SLOW, &SPI_RightIRQ, NULL, &masterSendTimer);
+
+        sleep_ms(200);
+        SPI_RightIRQ(NULL);
     }
-    add_repeating_timer_ms(POLL_INTERVAL_SLOW, SPI_RightIRQ, NULL, &masterSendTimer);
+    else
+        StartSlaveInterrupt();
 }
 
 #endif

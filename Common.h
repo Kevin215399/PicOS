@@ -11,6 +11,43 @@
 #include "string.h"
 #include "GeneralList.h"
 
+#define NO_DEBUG 0
+#define PRINT_ONLY 1
+#define PRINT_AND_DELAY 2
+
+//change this
+#define DEBUG_MODE PRINT_AND_DELAY
+
+#define printfAlways(...) printf(__VA_ARGS__)
+#if DEBUG_MODE != NO_DEBUG
+
+#define debugPrintf(...) printf(__VA_ARGS__)
+
+#if DEBUG_MODE == PRINT_AND_DELAY
+#define delay(x) sleep_ms(x)
+#else
+#define delay(x) \
+    do           \
+    {            \
+    } while (0)
+#endif
+
+#else
+
+#define debugPrintf(...) \
+    do                   \
+    {                    \
+    } while (0)
+
+#define delay(x) \
+    do           \
+    {            \
+    } while (0)
+    
+#endif
+
+
+
 int min(int a, int b)
 {
     return a < b ? a : b;
