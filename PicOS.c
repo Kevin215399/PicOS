@@ -54,21 +54,67 @@ int main()
             SetupBootMaster();
             RunBootMaster();
         }*/
-
-    printf("Fin\n");
     int lastCount = -1;
     while (true)
     {
 
         // printf("Dma tx channel busy? %d\n",(uint8_t)dma_channel_is_busy(transactionIn.dma_tx));
         // printf("Dma rx channel busy? %d\n",(uint8_t)dma_channel_is_busy(transactionIn.dma_rx));
-       /* int count = dma_hw->ch[transactionIn.dma_rx].transfer_count;
-        if (count != lastCount)
+
+        if (picoIndex == 0)
         {
+            int count = dma_hw->ch[transactionOut.dma_rx].transfer_count;
             printf("received bytes left: %d\n", count);
-            lastCount = count;
-        }*/
-       sleep_ms(1);
+
+            uint32_t status = spi_get_hw(spi0)->sr;
+            printf("SR: %08lx\n", status);
+
+            printf("Busy: %d\n", (int)dma_channel_is_busy(transactionOut.dma_rx));
+            printf("irq status: %d\n", (int)dma_channel_get_irq0_status(transactionOut.dma_rx));
+        }
+        else
+        {
+            int count = dma_hw->ch[transactionIn.dma_rx].transfer_count;
+            printf("received bytes left: %d\n", count);
+            count = dma_hw->ch[transactionIn.dma_tx].transfer_count;
+            printf("seny bytes left: %d\n", count);
+
+            printf("Byte in 0: %d\n", transactionIn.handshakeIn[0]);
+
+            uint32_t status = spi_get_hw(spi1)->sr;
+            printf("SR: %08lx\n", status);
+
+            printf("Busy: %d\n", (int)dma_channel_is_busy(transactionIn.dma_rx));
+            printf("irq status: %d\n", (int)dma_channel_get_irq0_status(transactionIn.dma_rx));
+
+            spi_hw_t *hw = spi_get_hw(spi1);
+
+            printf("CR0: %08lx\n", (unsigned long)hw->cr0);
+            printf("CR1: %08lx\n", (unsigned long)hw->cr1);
+        }
+
+        if (picoIndex == 0)
+        {
+            printf("out: ");
+            for (int i = 0; i < POLL_BUFFER_LENGTH; i++)
+                printf("%d ", transactionOut.handshakeOut[i]);
+            printf("\nin: ");
+            for (int i = 0; i < POLL_BUFFER_LENGTH; i++)
+                printf("%d ", transactionOut.handshakeIn[i]);
+            printf("\n");
+        }
+        else
+        {
+            printf("out: ");
+            for (int i = 0; i < POLL_BUFFER_LENGTH; i++)
+                printf("%d ", transactionIn.handshakeOut[i]);
+            printf("\nin: ");
+            for (int i = 0; i < POLL_BUFFER_LENGTH; i++)
+                printf("%d ", transactionIn.handshakeIn[i]);
+            printf("\n");
+        }
+
+        sleep_ms(1);
 
         /*
                 if(messagesIn.count >0){
